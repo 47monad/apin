@@ -48,8 +48,25 @@ app.Run(ctx, func(ctx context.Context) error {
 ```
 
 When the standard health service is enabled, `RunHealthCheck(ctx, service,
-interval, checker)` periodically updates its status and returns when `ctx` is
-cancelled. The checker should honor its context.
+interval, checker)` keeps the status of `service` current and returns when
+`ctx` is cancelled. The checker should honor its context.
+
+- `service` is published as NOT_SERVING immediately, so the name is never
+  NOT_FOUND while the first probe is pending or a dependency is unreachable.
+- The first probe runs immediately, not after `interval`; a healthy checker
+  reports SERVING as soon as it returns.
+- After that the checker runs every `interval` and the status is updated only
+  when the result changes. Each probe has a 2s timeout.
+- If `ctx` is already cancelled on entry, nothing is published or probed.
+- With a non-empty `service`, only that name is managed; `""` keeps the
+  standard health server's default SERVING. With `service == ""`, the checker
+  drives the overall server status: NOT_SERVING at entry until the first probe
+  passes, and NOT_SERVING whenever the checker fails.
+- Calling it again for the same name (for example a runner restart) resets the
+  name to NOT_SERVING until that call's first probe passes. The guarantee
+  starts once the function has been entered; a `Check` racing ahead of the
+  goroutine's start can still see NOT_FOUND for a named service, or the
+  default SERVING when `service == ""`.
 
 ## Shell
 
