@@ -25,9 +25,17 @@ const healthCheckTimeout = 2 * time.Second
 // publishing or probing, since the server is shutting down. A probe that
 // finishes after ctx was cancelled is discarded.
 //
-// The empty service name ("") is not touched: the standard health server
-// pre-registers it as SERVING for whole-server liveness, and RunHealthCheck
-// never changes it. Pass a non-empty name to report dependency readiness.
+// Two modes. With a non-empty service, only that name is managed and the
+// empty name ("") keeps the standard health server's default of SERVING. With
+// service == "", the checker drives the overall server status: it becomes
+// NOT_SERVING at entry until the first probe passes, and NOT_SERVING whenever
+// the checker fails.
+//
+// Calling RunHealthCheck again for the same name (for example a runner
+// restart) resets it to NOT_SERVING until that call's first probe passes. The
+// NOT_SERVING guarantee starts once the function has been entered: a Check
+// that races ahead of the goroutine's start can still see NOT_FOUND for a
+// named service.
 func (shell *ServerShell) RunHealthCheck(ctx context.Context, service string, interval time.Duration, checker func(context.Context) bool) error {
 	if shell == nil || shell.HealthServer == nil {
 		return errors.New("grpcinitr: health checking is not enabled")

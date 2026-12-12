@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,7 +249,7 @@ func TestRunHealthCheckPublishesFirstResult(t *testing.T) {
 	}
 }
 
-func TestRunHealthCheckReturnsOnCancelBeforeFirstCheck(t *testing.T) {
+func TestRunHealthCheckReturnsWithoutProbingWhenCancelledAtEntry(t *testing.T) {
 	shell, err := grpcinitr.New(t.Context(), grpcinitr.WithHealthCheck(true))
 	require.NoError(t, err)
 	defer func() { _ = shell.Close(t.Context()) }()
@@ -303,11 +304,24 @@ func TestRunHealthCheckFirstProbeDoesNotWaitForTick(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			called := make(chan struct{}, 1)
 			done := make(chan error, 1)
 			go func() {
-				done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool { return tc.check })
+				done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool {
+					select {
+					case called <- struct{}{}:
+					default:
+					}
+					return tc.check
+				})
 			}()
 
+			// With a 1h interval, only the immediate first probe can call this.
+			select {
+			case <-called:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first probe did not run before the first tick")
+			}
 			requireHealthStatus(t, shell, "api", tc.status)
 			// Liveness for "" is never changed.
 			requireHealthStatus(t, shell, "", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -450,4 +464,42 @@ func TestCloseUsesCallerDeadlineToForceStop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("forced stop did not unblock the active request")
 	}
+}
+
+func TestRunHealthCheckEmptyNameDrivesOverallStatus(t *testing.T) {
+	shell, err := grpcinitr.New(t.Context(), grpcinitr.WithHealthCheck(true))
+	require.NoError(t, err)
+	defer func() { _ = shell.Close(t.Context()) }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var healthy atomic.Bool
+	healthy.Store(true)
+	var calls atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- shell.RunHealthCheck(ctx, "", 5*time.Millisecond, func(context.Context) bool {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return healthy.Load()
+		})
+	}()
+
+	<-started
+	got, err := healthStatus(shell, "")
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, got)
+
+	close(release)
+	requireHealthStatus(t, shell, "", grpc_health_v1.HealthCheckResponse_SERVING)
+
+	healthy.Store(false)
+	requireHealthStatus(t, shell, "", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+
+	cancel()
+	require.NoError(t, <-done)
 }
