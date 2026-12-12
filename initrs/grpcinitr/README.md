@@ -48,8 +48,19 @@ app.Run(ctx, func(ctx context.Context) error {
 ```
 
 When the standard health service is enabled, `RunHealthCheck(ctx, service,
-interval, checker)` periodically updates its status and returns when `ctx` is
-cancelled. The checker should honor its context.
+interval, checker)` keeps the status of `service` current and returns when
+`ctx` is cancelled. The checker should honor its context.
+
+- `service` is published as NOT_SERVING immediately, so the name is never
+  NOT_FOUND while the first probe is pending or a dependency is unreachable.
+- The first probe runs immediately, not after `interval`; a healthy checker
+  reports SERVING as soon as it returns.
+- After that the checker runs every `interval` and the status is updated only
+  when the result changes. Each probe has a 2s timeout.
+- If `ctx` is already cancelled on entry, nothing is published or probed.
+- The empty name `""` is never touched. The standard health server
+  pre-registers it as SERVING (whole-server liveness); use a non-empty name
+  for dependency readiness.
 
 ## Shell
 

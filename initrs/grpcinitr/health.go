@@ -10,10 +10,24 @@ import (
 
 const healthCheckTimeout = 2 * time.Second
 
-// RunHealthCheck periodically updates the registered gRPC health service.
-// The first checker result is always published, so a named service starts as
-// SERVING or NOT_SERVING instead of staying SERVICE_UNKNOWN. The checker
-// should honor its context so it can be interrupted on shutdown.
+// RunHealthCheck keeps the standard gRPC health status of service in step
+// with checker and returns nil when ctx is cancelled.
+//
+// Startup contract: after argument validation, service is published as
+// NOT_SERVING synchronously, before RunHealthCheck probes anything, so the
+// name is never NOT_FOUND while the first probe is pending or when a
+// dependency is unreachable. The first probe then runs immediately (not after
+// interval), and its result is published. Afterwards the checker runs every
+// interval and the status is only updated when the result changes. Each probe
+// gets a 2s timeout derived from ctx; the checker should honor its context.
+//
+// If ctx is already cancelled on entry, RunHealthCheck returns nil without
+// publishing or probing, since the server is shutting down. A probe that
+// finishes after ctx was cancelled is discarded.
+//
+// The empty service name ("") is not touched: the standard health server
+// pre-registers it as SERVING for whole-server liveness, and RunHealthCheck
+// never changes it. Pass a non-empty name to report dependency readiness.
 func (shell *ServerShell) RunHealthCheck(ctx context.Context, service string, interval time.Duration, checker func(context.Context) bool) error {
 	if shell == nil || shell.HealthServer == nil {
 		return errors.New("grpcinitr: health checking is not enabled")
@@ -24,33 +38,45 @@ func (shell *ServerShell) RunHealthCheck(ctx context.Context, service string, in
 	if checker == nil {
 		return errors.New("grpcinitr: health checker is nil")
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	serving := false
+	shell.HealthServer.SetServingStatus(service, healthgrpc.HealthCheckResponse_NOT_SERVING)
 
-	serving := true
-	published := false
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
-			isServing := checker(checkCtx)
-			cancel()
-			if ctx.Err() != nil {
-				return nil
-			}
-			if published && isServing == serving {
-				continue
-			}
+	// probe runs one check and reports whether ctx was cancelled meanwhile.
+	probe := func() (cancelled bool) {
+		checkCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+		isServing := checker(checkCtx)
+		cancel()
+		if ctx.Err() != nil {
+			return true
+		}
+		if isServing != serving {
 			status := healthgrpc.HealthCheckResponse_NOT_SERVING
 			if isServing {
 				status = healthgrpc.HealthCheckResponse_SERVING
 			}
 			shell.HealthServer.SetServingStatus(service, status)
 			serving = isServing
-			published = true
+		}
+		return false
+	}
+
+	if probe() {
+		return nil
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if probe() {
+				return nil
+			}
 		}
 	}
 }

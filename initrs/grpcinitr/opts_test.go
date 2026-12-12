@@ -189,9 +189,8 @@ func TestRunHealthCheckUpdatesHealthServiceAndStopsOnContext(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("health checker was not called")
 	}
-	response, err := shell.HealthServer.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{Service: "api"})
-	require.NoError(t, err)
-	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, response.Status)
+	// Publication happens after the checker returns, so wait for it.
+	requireHealthStatus(t, shell, "api", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 
 	cancel()
 	require.NoError(t, <-done)
@@ -255,23 +254,130 @@ func TestRunHealthCheckReturnsOnCancelBeforeFirstCheck(t *testing.T) {
 	defer func() { _ = shell.Close(t.Context()) }()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	called := make(chan struct{}, 1)
-	done := make(chan error, 1)
-	go func() {
-		done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool {
-			called <- struct{}{}
-			return true
-		})
-	}()
-
 	cancel()
-	require.NoError(t, <-done)
+	called := make(chan struct{}, 1)
+	require.NoError(t, shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool {
+		called <- struct{}{}
+		return true
+	}))
 
 	select {
 	case <-called:
 		t.Fatal("checker ran after cancellation")
 	default:
 	}
+	// An already-cancelled context publishes nothing.
+	_, err = shell.HealthServer.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{Service: "api"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
+func healthStatus(shell *grpcinitr.ServerShell, service string) (grpc_health_v1.HealthCheckResponse_ServingStatus, error) {
+	response, err := shell.HealthServer.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{Service: service})
+	if err != nil {
+		return grpc_health_v1.HealthCheckResponse_UNKNOWN, err
+	}
+	return response.Status, nil
+}
+
+func requireHealthStatus(t *testing.T, shell *grpcinitr.ServerShell, service string, want grpc_health_v1.HealthCheckResponse_ServingStatus) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		got, err := healthStatus(shell, service)
+		return err == nil && got == want
+	}, 2*time.Second, time.Millisecond, "service %q did not reach %v", service, want)
+}
+
+func TestRunHealthCheckFirstProbeDoesNotWaitForTick(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		check  bool
+		status grpc_health_v1.HealthCheckResponse_ServingStatus
+	}{
+		{name: "healthy", check: true, status: grpc_health_v1.HealthCheckResponse_SERVING},
+		{name: "unhealthy", check: false, status: grpc_health_v1.HealthCheckResponse_NOT_SERVING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shell, err := grpcinitr.New(t.Context(), grpcinitr.WithHealthCheck(true))
+			require.NoError(t, err)
+			defer func() { _ = shell.Close(t.Context()) }()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool { return tc.check })
+			}()
+
+			requireHealthStatus(t, shell, "api", tc.status)
+			// Liveness for "" is never changed.
+			requireHealthStatus(t, shell, "", grpc_health_v1.HealthCheckResponse_SERVING)
+
+			cancel()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+func TestRunHealthCheckReportsNotServingWhileFirstProbeBlocks(t *testing.T) {
+	shell, err := grpcinitr.New(t.Context(), grpcinitr.WithHealthCheck(true))
+	require.NoError(t, err)
+	defer func() { _ = shell.Close(t.Context()) }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool {
+			close(started)
+			<-release
+			return true
+		})
+	}()
+
+	<-started
+	got, err := healthStatus(shell, "api")
+	require.NoError(t, err, "named service must not be NOT_FOUND while the first probe runs")
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, got)
+	got, err = healthStatus(shell, "")
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, got)
+
+	close(release)
+	requireHealthStatus(t, shell, "api", grpc_health_v1.HealthCheckResponse_SERVING)
+	requireHealthStatus(t, shell, "", grpc_health_v1.HealthCheckResponse_SERVING)
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestRunHealthCheckCancelDuringFirstProbeDoesNotPublishResult(t *testing.T) {
+	shell, err := grpcinitr.New(t.Context(), grpcinitr.WithHealthCheck(true))
+	require.NoError(t, err)
+	defer func() { _ = shell.Close(t.Context()) }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- shell.RunHealthCheck(ctx, "api", time.Hour, func(context.Context) bool {
+			close(started)
+			<-release
+			return true
+		})
+	}()
+
+	<-started
+	cancel()
+	close(release)
+	require.NoError(t, <-done)
+
+	got, err := healthStatus(shell, "api")
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, got)
 }
 
 func TestServeReturnsOnContextAndCloseStopsNativeServer(t *testing.T) {
