@@ -35,7 +35,7 @@ const healthCheckTimeout = 2 * time.Second
 // restart) resets it to NOT_SERVING until that call's first probe passes. The
 // NOT_SERVING guarantee starts once the function has been entered: a Check
 // that races ahead of the goroutine's start can still see NOT_FOUND for a
-// named service.
+// named service, or the default SERVING when service == "".
 func (shell *ServerShell) RunHealthCheck(ctx context.Context, service string, interval time.Duration, checker func(context.Context) bool) error {
 	if shell == nil || shell.HealthServer == nil {
 		return errors.New("grpcinitr: health checking is not enabled")
